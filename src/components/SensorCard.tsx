@@ -48,6 +48,7 @@ type Props = {
   errorMessage?: string
   liveValue?: Record<string, unknown> | null
   liveTopContent?: React.ReactNode
+  headerActions?: React.ReactNode
   onToggle: () => void
 }
 
@@ -59,6 +60,7 @@ export function SensorCard({
   errorMessage,
   liveValue,
   liveTopContent,
+  headerActions,
   onToggle,
 }: Props) {
   return (
@@ -68,6 +70,8 @@ export function SensorCard({
           <Text style={styles.title}>{title}</Text>
           {subtitle ? <Text style={styles.subtitle}>{subtitle}</Text> : null}
         </View>
+
+        {headerActions ? <View style={styles.headerActions}>{headerActions}</View> : null}
 
         <Pressable
           accessibilityRole="button"
@@ -122,6 +126,11 @@ const styles = StyleSheet.create({
   },
   headerText: {
     flex: 1,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
   title: {
     fontSize: 16,

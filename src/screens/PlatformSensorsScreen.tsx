@@ -1,7 +1,11 @@
-import React, { useMemo, useState } from 'react'
+import React, { useMemo, useRef, useState } from 'react'
 import {
+  Alert,
+  AppState,
   PermissionsAndroid,
+  Pressable,
   Platform,
+  PanResponder,
   ScrollView,
   StyleSheet,
   Text,
@@ -24,14 +28,26 @@ import {
   iosStopPedometer,
   isMobileSensorsAvailable,
   mobileSensorsEmitter,
+  deleteAllRecordings,
+  deleteRecording,
+  getWavWaveform,
+  setAudioPlaybackVolume,
+  pauseAudioPlayback,
+  resumeAudioPlayback,
+  seekAudioPlayback,
+  startAudioPlayback,
+  startAudioRecording,
   startMicrophone,
   startLocationUpdates,
+  stopAudioPlayback,
+  stopAudioRecording,
   stopMicrophone,
   stopLocationUpdates,
   type IOSActivityPayload,
   type IOSAltimeterPayload,
   type IOSPedometerPayload,
   type MobileSensorsAndroidPayload,
+  type MobileSensorsAudioPlaybackPayload,
   type MobileSensorsErrorPayload,
   type MobileSensorsLocationPayload,
   type MobileSensorsMicrophonePayload,
@@ -150,6 +166,40 @@ type MicrophoneLive = {
   timestampMs?: number
 }
 
+type RecordingState = 'idle' | 'recording' | 'saved'
+type PlaybackState = 'stopped' | 'playing' | 'paused'
+
+export function formatMmSs(ms: number) {
+  const total = Math.max(0, Math.floor(ms / 1000))
+  const mm = Math.floor(total / 60)
+  const ss = total % 60
+  return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`
+}
+
+export function estimatePlaybackPositionMs(opts: {
+  lastPositionMs: number
+  lastUpdateWallMs: number
+  nowWallMs: number
+  durationMs: number
+}) {
+  const { durationMs, lastPositionMs, lastUpdateWallMs, nowWallMs } = opts
+  if (durationMs <= 0) return 0
+  const delta = Math.max(0, nowWallMs - lastUpdateWallMs)
+  const next = lastPositionMs + delta
+  return Math.max(0, Math.min(durationMs, next))
+}
+
+export function shouldRestartFromBeginning(opts: {
+  playbackState: 'playing' | 'paused' | 'stopped'
+  positionMs: number
+  durationMs: number
+}) {
+  const { playbackState, positionMs, durationMs } = opts
+  if (playbackState !== 'paused') return false
+  if (durationMs <= 0) return false
+  return positionMs >= durationMs - 200
+}
+
 function clamp01(n: number) {
   if (n <= 0) return 0
   if (n >= 1) return 1
@@ -166,7 +216,7 @@ function normalizeMicrophone(p: MobileSensorsMicrophonePayload): number {
   return 0
 }
 
-function useMicrophoneStream(opts: { key: string; enabled: boolean; uiThrottleMs: number }) {
+function useMicrophoneStream(opts: { key: string; enabled: boolean; uiThrottleMs: number; startNative?: boolean }) {
   const [live, setLive] = useState<MicrophoneLive | null>(null)
   const [status, setStatus] = useState<SensorStatus>('inactive')
   const [errorMessage, setErrorMessage] = useState<string | undefined>(undefined)
@@ -204,7 +254,9 @@ function useMicrophoneStream(opts: { key: string; enabled: boolean; uiThrottleMs
       setErrorMessage(`${p.code}: ${p.message}`)
     })
 
+    let didStartNative = false
     const start = async () => {
+      if (opts.startNative === false) return
       try {
         setStatus('active')
         setErrorMessage(undefined)
@@ -221,6 +273,7 @@ function useMicrophoneStream(opts: { key: string; enabled: boolean; uiThrottleMs
         }
 
         await startMicrophone(16000)
+        didStartNative = true
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e)
         if (message.includes('E_MODULE_UNAVAILABLE')) {
@@ -239,10 +292,10 @@ function useMicrophoneStream(opts: { key: string; enabled: boolean; uiThrottleMs
       alive = false
       sub.remove()
       errSub.remove()
-      stopMicrophone().catch(() => {})
+      if (didStartNative) stopMicrophone().catch(() => {})
       setStatus('inactive')
     }
-  }, [opts.enabled, opts.key, opts.uiThrottleMs])
+  }, [opts.enabled, opts.key, opts.startNative, opts.uiThrottleMs])
 
   return { live: throttledLive, status, errorMessage }
 }
@@ -431,6 +484,156 @@ export function PlatformSensorsScreen() {
     activity: false,
   })
 
+  const [recordingState, setRecordingState] = useState<RecordingState>('idle')
+  const [recordingFilePath, setRecordingFilePath] = useState<string | null>(null)
+  const [recordingDurationMs, setRecordingDurationMs] = useState<number>(0)
+  const [recordingElapsedMs, setRecordingElapsedMs] = useState<number>(0)
+  const recordingStartMsRef = useRef<number | null>(null)
+
+  const [waveform, setWaveform] = useState<number[]>([])
+  const [timelineWidth, setTimelineWidth] = useState<number>(0)
+
+  const [playbackState, setPlaybackState] = useState<PlaybackState>('stopped')
+  const [playbackPositionMs, setPlaybackPositionMs] = useState<number>(0)
+  const [playbackDurationMs, setPlaybackDurationMs] = useState<number>(0)
+  const [playbackVolume01, setPlaybackVolume01] = useState<number>(1)
+
+  const playbackStateRef = useRef<PlaybackState>('stopped')
+  const playbackClockRef = useRef<{ lastPositionMs: number; lastUpdateWallMs: number }>({
+    lastPositionMs: 0,
+    lastUpdateWallMs: Date.now(),
+  })
+  const isDraggingTimelineRef = useRef<boolean>(false)
+
+  React.useEffect(() => {
+    playbackStateRef.current = playbackState
+  }, [playbackState])
+
+  const resetAudioUi = React.useCallback(() => {
+    recordingStartMsRef.current = null
+    setRecordingState('idle')
+    setRecordingFilePath(null)
+    setRecordingDurationMs(0)
+    setRecordingElapsedMs(0)
+    setWaveform([])
+    setPlaybackState('stopped')
+    setPlaybackPositionMs(0)
+    setPlaybackDurationMs(0)
+    playbackClockRef.current = { lastPositionMs: 0, lastUpdateWallMs: Date.now() }
+    isDraggingTimelineRef.current = false
+  }, [])
+
+  React.useEffect(() => {
+    const sub = mobileSensorsEmitter.addListener(
+      'mobileSensors:onAudioPlayback',
+      (p: MobileSensorsAudioPlaybackPayload) => {
+        const pos = Number(p.positionMs) || 0
+        const dur = Number(p.durationMs) || 0
+
+        if (playbackStateRef.current === 'stopped' && p.state !== 'playing') {
+          return
+        }
+
+        playbackClockRef.current = { lastPositionMs: pos, lastUpdateWallMs: Date.now() }
+
+        if (dur > 0 && pos >= dur - 20 && p.state !== 'playing') {
+          stopAudioPlayback().catch(() => {})
+          setPlaybackDurationMs(dur)
+          setPlaybackPositionMs(0)
+          setPlaybackState('stopped')
+          playbackClockRef.current = { lastPositionMs: 0, lastUpdateWallMs: Date.now() }
+          return
+        }
+
+        setPlaybackPositionMs(pos)
+        setPlaybackDurationMs(dur)
+        setPlaybackState(p.state === 'playing' ? 'playing' : 'paused')
+      },
+    )
+    return () => sub.remove()
+  }, [])
+
+  React.useEffect(() => {
+    const sub = mobileSensorsEmitter.addListener('mobileSensors:onAudioPlaybackEnded', (p: any) => {
+      const dur = Number(p?.durationMs) || 0
+      stopAudioPlayback().catch(() => {})
+      setPlaybackDurationMs(dur)
+      setPlaybackPositionMs(0)
+      setPlaybackState('stopped')
+      playbackClockRef.current = { lastPositionMs: 0, lastUpdateWallMs: Date.now() }
+    })
+    return () => sub.remove()
+  }, [])
+
+  React.useEffect(() => {
+    if (playbackState !== 'playing') return
+    const id = setInterval(() => {
+      if (isDraggingTimelineRef.current) return
+      const dur = playbackDurationMs
+      const now = Date.now()
+      const next = estimatePlaybackPositionMs({
+        lastPositionMs: playbackClockRef.current.lastPositionMs,
+        lastUpdateWallMs: playbackClockRef.current.lastUpdateWallMs,
+        nowWallMs: now,
+        durationMs: dur,
+      })
+
+      playbackClockRef.current = { lastPositionMs: next, lastUpdateWallMs: now }
+      setPlaybackPositionMs(next)
+
+      if (dur > 0 && next >= dur) {
+        stopAudioPlayback().catch(() => {})
+        setPlaybackPositionMs(0)
+        setPlaybackState('stopped')
+        playbackClockRef.current = { lastPositionMs: 0, lastUpdateWallMs: Date.now() }
+      }
+    }, 1000)
+    return () => clearInterval(id)
+  }, [playbackDurationMs, playbackState])
+
+  React.useEffect(() => {
+    if (recordingState !== 'saved') return
+    setAudioPlaybackVolume(playbackVolume01).catch(() => {})
+  }, [playbackVolume01, recordingState])
+
+  React.useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'inactive' || state === 'background') {
+        stopAudioPlayback().catch(() => {})
+        stopAudioRecording().catch(() => {})
+        deleteAllRecordings().catch(() => {})
+        resetAudioUi()
+      }
+    })
+    return () => {
+      sub.remove()
+      stopAudioPlayback().catch(() => {})
+      stopAudioRecording().catch(() => {})
+      deleteAllRecordings().catch(() => {})
+    }
+  }, [resetAudioUi])
+
+  React.useEffect(() => {
+    if (recordingState !== 'recording') return
+    const id = setInterval(() => {
+      const start = recordingStartMsRef.current
+      if (!start) return
+      setRecordingElapsedMs(Date.now() - start)
+    }, 250)
+    return () => clearInterval(id)
+  }, [recordingState])
+
+  React.useEffect(() => {
+    if (recordingState !== 'saved') return
+    if (!recordingFilePath) return
+    if (timelineWidth <= 0) return
+
+    const bars = Math.max(1, Math.floor(timelineWidth / 0.5))
+    getWavWaveform(recordingFilePath, bars)
+      .then((w) => setWaveform(Array.isArray(w) ? w : []))
+      .catch(() => setWaveform([]))
+  }, [recordingFilePath, recordingState, timelineWidth])
+
   const location = useLocationStream({
     key: 'location',
     enabled: enabled.location,
@@ -440,6 +643,7 @@ export function PlatformSensorsScreen() {
   const microphone = useMicrophoneStream({
     key: 'microphone',
     enabled: enabled.microphone,
+    startNative: recordingState === 'idle',
     uiThrottleMs: 50,
   })
 
@@ -601,6 +805,283 @@ export function PlatformSensorsScreen() {
       confidence: Number(p.confidence),
     }),
   })
+
+  const audioDurationMs = playbackDurationMs || recordingDurationMs
+  const progress01 = audioDurationMs > 0 ? clamp01(playbackPositionMs / audioDurationMs) : 0
+  const cursorLeft = timelineWidth > 0 ? progress01 * timelineWidth : 0
+
+  const timelinePanResponder = useMemo(() => {
+    const canDrag = recordingState === 'saved' && timelineWidth > 0 && audioDurationMs > 0
+    const toPosition = (x: number) => {
+      const clamped = clamp01(x / timelineWidth)
+      return clamped * audioDurationMs
+    }
+
+    return PanResponder.create({
+      onStartShouldSetPanResponder: () => canDrag,
+      onMoveShouldSetPanResponder: () => canDrag,
+      onPanResponderGrant: (evt) => {
+        if (!canDrag) return
+        isDraggingTimelineRef.current = true
+        setPlaybackPositionMs(toPosition(evt.nativeEvent.locationX))
+      },
+      onPanResponderMove: (evt) => {
+        if (!canDrag) return
+        setPlaybackPositionMs(toPosition(evt.nativeEvent.locationX))
+      },
+      onPanResponderRelease: (evt) => {
+        if (!canDrag) return
+        isDraggingTimelineRef.current = false
+        const pos = toPosition(evt.nativeEvent.locationX)
+        setPlaybackPositionMs(pos)
+        playbackClockRef.current = { lastPositionMs: pos, lastUpdateWallMs: Date.now() }
+        seekAudioPlayback(Math.round(pos)).catch(() => {})
+      },
+    })
+  }, [audioDurationMs, recordingState, timelineWidth])
+
+  const onPressRecord = React.useCallback(async () => {
+    if (recordingState === 'saved') {
+      Alert.alert(
+        'Registrazione già presente',
+        'Elimina o riproduci la registrazione corrente prima di registrare di nuovo.',
+      )
+      return
+    }
+
+    if (recordingState === 'recording') {
+      try {
+        const res = await stopAudioRecording()
+        setRecordingState('saved')
+        setRecordingDurationMs(Number(res.durationMs) || 0)
+        setRecordingFilePath(res.filePath)
+        setEnabled((prev) => ({ ...prev, microphone: false }))
+      } catch (e) {
+        Alert.alert('Errore', e instanceof Error ? e.message : String(e))
+      }
+      return
+    }
+
+    try {
+      if (Platform.OS === 'android') {
+        const res = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO)
+        if (res !== PermissionsAndroid.RESULTS.GRANTED) {
+          Alert.alert('Errore', 'Permesso RECORD_AUDIO negato')
+          return
+        }
+      }
+
+      stopAudioPlayback().catch(() => {})
+      setPlaybackState('stopped')
+      setPlaybackPositionMs(0)
+      setPlaybackDurationMs(0)
+      setWaveform([])
+      setRecordingDurationMs(0)
+      setRecordingElapsedMs(0)
+      setRecordingFilePath(null)
+
+      recordingStartMsRef.current = Date.now()
+      setRecordingElapsedMs(0)
+      setRecordingState('recording')
+      setEnabled((prev) => ({ ...prev, microphone: true }))
+
+      const started = await startAudioRecording({ sampleRateHz: 16000 })
+      setRecordingFilePath(started.filePath)
+    } catch (e) {
+      Alert.alert('Errore', e instanceof Error ? e.message : String(e))
+      recordingStartMsRef.current = null
+      setRecordingState('idle')
+      setEnabled((prev) => ({ ...prev, microphone: false }))
+    }
+  }, [recordingState])
+
+  const onPressPlayPause = React.useCallback(async () => {
+    if (!recordingFilePath || recordingState !== 'saved') return
+    try {
+      if (playbackState === 'playing') {
+        playbackClockRef.current = { lastPositionMs: playbackPositionMs, lastUpdateWallMs: Date.now() }
+        await pauseAudioPlayback()
+        setPlaybackState('paused')
+        return
+      }
+
+      if (playbackState === 'paused') {
+        if (
+          shouldRestartFromBeginning({
+            playbackState,
+            positionMs: playbackPositionMs,
+            durationMs: playbackDurationMs,
+          })
+        ) {
+          await stopAudioPlayback().catch(() => {})
+          setPlaybackState('stopped')
+          setPlaybackPositionMs(0)
+          playbackClockRef.current = { lastPositionMs: 0, lastUpdateWallMs: Date.now() }
+
+          setAudioPlaybackVolume(playbackVolume01).catch(() => {})
+          const res = await startAudioPlayback(recordingFilePath)
+          setPlaybackDurationMs(Number(res.durationMs) || 0)
+          setPlaybackPositionMs(0)
+          setPlaybackState('playing')
+          playbackClockRef.current = { lastPositionMs: 0, lastUpdateWallMs: Date.now() }
+          return
+        }
+
+        playbackClockRef.current = { lastPositionMs: playbackPositionMs, lastUpdateWallMs: Date.now() }
+        setAudioPlaybackVolume(playbackVolume01).catch(() => {})
+        await resumeAudioPlayback()
+        setPlaybackState('playing')
+        return
+      }
+
+      playbackClockRef.current = { lastPositionMs: 0, lastUpdateWallMs: Date.now() }
+      setAudioPlaybackVolume(playbackVolume01).catch(() => {})
+      const res = await startAudioPlayback(recordingFilePath)
+      setPlaybackDurationMs(Number(res.durationMs) || 0)
+      setPlaybackPositionMs(0)
+      setPlaybackState('playing')
+    } catch (e) {
+      Alert.alert('Errore', e instanceof Error ? e.message : String(e))
+    }
+  }, [playbackDurationMs, playbackPositionMs, playbackState, playbackVolume01, recordingFilePath, recordingState])
+
+  const onPressStopPlayback = React.useCallback(async () => {
+    try {
+      await stopAudioPlayback()
+    } catch {
+    }
+    setPlaybackState('stopped')
+    setPlaybackPositionMs(0)
+    playbackClockRef.current = { lastPositionMs: 0, lastUpdateWallMs: Date.now() }
+    isDraggingTimelineRef.current = false
+  }, [])
+
+  const onPressTrash = React.useCallback(() => {
+    if (!recordingFilePath || recordingState === 'idle') return
+    Alert.alert(
+      'Elimina registrazione',
+      'Vuoi cancellare definitivamente la registrazione corrente?',
+      [
+        { text: 'Annulla', style: 'cancel' },
+        {
+          text: 'Elimina',
+          style: 'destructive',
+          onPress: () => {
+            stopAudioPlayback().catch(() => {})
+            stopAudioRecording().catch(() => {})
+            deleteRecording(recordingFilePath).catch(() => {})
+            resetAudioUi()
+          },
+        },
+      ],
+    )
+  }, [recordingFilePath, recordingState, resetAudioUi])
+
+  const microphoneLiveTop = (
+    <View style={styles.micPanel}>
+      <View style={styles.micPanelTopRow}>
+        <Pressable
+          accessibilityRole="button"
+          onPress={onPressRecord}
+          style={[
+            styles.recordButton,
+            recordingState === 'recording' ? styles.recordButtonOn : styles.recordButtonOff,
+          ]}
+        >
+          <View style={[styles.micIcon, recordingState === 'recording' ? styles.micIconOn : null]} />
+          <Text style={[styles.recordButtonText, recordingState === 'recording' ? styles.recordButtonTextOn : null]}>
+            {recordingState === 'recording' ? 'Stop' : 'Registra'}
+          </Text>
+        </Pressable>
+
+        <View style={styles.micTimerBox}>
+          <Text style={styles.micTimerText}>
+            {recordingState === 'recording'
+              ? formatMmSs(recordingElapsedMs)
+              : recordingState === 'saved'
+                ? formatMmSs(recordingDurationMs)
+                : '00:00'}
+          </Text>
+        </View>
+
+        <Pressable
+          accessibilityRole="button"
+          onPress={onPressTrash}
+          style={styles.trashButton}
+        >
+          <Text style={styles.trashText}>Cestino</Text>
+        </Pressable>
+      </View>
+
+      <RGBWaveform
+        active={enabled.microphone}
+        level={
+          microphone.live && typeof (microphone.live as any).normalized === 'number'
+            ? (microphone.live as any).normalized
+            : 0
+        }
+      />
+
+      {recordingState === 'saved' ? (
+        <View style={styles.playerBox}>
+          <View
+            style={styles.timeline}
+            onLayout={(e) => setTimelineWidth(e.nativeEvent.layout.width)}
+            {...timelinePanResponder.panHandlers}
+          >
+            <View style={styles.waveformRow}>
+              {waveform.map((v, idx) => (
+                <View
+                  key={idx}
+                  style={[
+                    styles.waveBar,
+                    { height: Math.max(2, Math.min(64, v * 64)) },
+                  ]}
+                />
+              ))}
+            </View>
+            <View style={[styles.cursor, { left: cursorLeft }]} />
+          </View>
+
+          <View style={styles.playerControls}>
+            <Pressable accessibilityRole="button" onPress={onPressPlayPause} style={styles.playerButton}>
+              <Text style={styles.playerButtonText}>
+                {playbackState === 'playing' ? 'Pausa' : 'Play'}
+              </Text>
+            </Pressable>
+
+            <Pressable accessibilityRole="button" onPress={onPressStopPlayback} style={styles.playerButton}>
+              <Text style={styles.playerButtonText}>Stop</Text>
+            </Pressable>
+
+            <View style={styles.volumeBox}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setPlaybackVolume01((v) => Math.max(0, Math.round((v - 0.1) * 10) / 10))}
+                style={styles.volumeButton}
+              >
+                <Text style={styles.volumeButtonText}>Vol -</Text>
+              </Pressable>
+              <Text style={styles.volumeText}>{Math.round(playbackVolume01 * 100)}%</Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setPlaybackVolume01((v) => Math.min(1, Math.round((v + 0.1) * 10) / 10))}
+                style={styles.volumeButton}
+              >
+                <Text style={styles.volumeButtonText}>Vol +</Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.durationBox}>
+              <Text style={styles.durationText}>{formatMmSs(playbackPositionMs)}</Text>
+              <Text style={styles.durationText}> / </Text>
+              <Text style={styles.durationText}>{formatMmSs(audioDurationMs)}</Text>
+            </View>
+          </View>
+        </View>
+      ) : null}
+    </View>
+  )
 
   const cards = useMemo(() => {
     const notImplemented = {
@@ -820,23 +1301,16 @@ export function PlatformSensorsScreen() {
             status={c.data.status}
             errorMessage={c.data.errorMessage}
             liveTopContent={
-              c.key === 'microphone' ? (
-                <RGBWaveform
-                  active={enabled[c.key]}
-                  level={
-                    c.data.live && typeof (c.data.live as any).normalized === 'number'
-                      ? (c.data.live as any).normalized
-                      : 0
-                  }
-                />
-              ) : undefined
+              c.key === 'microphone' ? microphoneLiveTop : undefined
             }
             liveValue={c.data.live}
             onToggle={() =>
-              setEnabled((prev) => ({
-                ...prev,
-                [c.key]: !prev[c.key],
-              }))
+              c.key === 'microphone' && recordingState === 'recording'
+                ? Alert.alert('Registrazione in corso', 'Interrompi la registrazione prima di disattivare il microfono.')
+                : setEnabled((prev) => ({
+                    ...prev,
+                    [c.key]: !prev[c.key],
+                  }))
             }
           />
         ))}
@@ -864,5 +1338,145 @@ const styles = StyleSheet.create({
   },
   list: {
     gap: 12,
+  },
+  micPanel: {
+    gap: 10,
+  },
+  micPanelTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  recordButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+  },
+  recordButtonOn: {
+    backgroundColor: '#111',
+  },
+  recordButtonOff: {
+    backgroundColor: '#efefef',
+  },
+  recordButtonText: {
+    fontWeight: '800',
+    color: '#111',
+  },
+  recordButtonTextOn: {
+    color: '#fff',
+  },
+  micIcon: {
+    width: 12,
+    height: 18,
+    borderWidth: 2,
+    borderColor: '#111',
+    borderRadius: 8,
+  },
+  micIconOn: {
+    borderColor: '#fff',
+  },
+  micTimerBox: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: '#fff',
+    borderWidth: 1,
+    borderColor: '#e6e6e6',
+  },
+  micTimerText: {
+    fontFamily: 'Menlo',
+    fontWeight: '800',
+    color: '#111',
+  },
+  trashButton: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: '#fff',
+    borderWidth: 1,
+    borderColor: '#e6e6e6',
+  },
+  trashText: {
+    fontWeight: '800',
+    color: '#b00020',
+  },
+  playerBox: {
+    gap: 10,
+  },
+  timeline: {
+    height: 72,
+    borderRadius: 12,
+    backgroundColor: '#fff',
+    borderWidth: 1,
+    borderColor: '#e6e6e6',
+    overflow: 'hidden',
+    justifyContent: 'flex-end',
+  },
+  waveformRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    height: 72,
+  },
+  waveBar: {
+    width: 0.5,
+    backgroundColor: '#000',
+  },
+  cursor: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    width: 2,
+    backgroundColor: '#000',
+  },
+  playerControls: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  playerButton: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: '#efefef',
+  },
+  playerButtonText: {
+    fontWeight: '800',
+    color: '#111',
+  },
+  durationBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  durationText: {
+    fontFamily: 'Menlo',
+    fontWeight: '800',
+    color: '#111',
+  },
+  volumeBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  volumeButton: {
+    paddingHorizontal: 10,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: '#efefef',
+  },
+  volumeButtonText: {
+    fontWeight: '800',
+    color: '#111',
+  },
+  volumeText: {
+    fontFamily: 'Menlo',
+    fontWeight: '800',
+    color: '#111',
+    minWidth: 44,
+    textAlign: 'center',
   },
 })

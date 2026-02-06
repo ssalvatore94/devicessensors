@@ -54,6 +54,43 @@ export type MobileSensorsMicrophonePayload = {
   db?: number
   normalized?: number
   timestampMs?: number
+  peakDb?: number
+}
+
+export type MobileSensorsAudioPlaybackPayload = {
+  state: 'playing' | 'paused'
+  positionMs: number
+  durationMs: number
+}
+
+export type MobileSensorsAudioPlaybackEndedPayload = {
+  positionMs: number
+  durationMs: number
+}
+
+export type StartAudioRecordingResult = {
+  filePath: string
+}
+
+export type StopAudioRecordingResult = {
+  filePath: string
+  durationMs: number
+  gainApplied?: number
+  peakBefore?: number
+  peakAfter?: number
+  sampleRateHz?: number
+  channels?: number
+  bitDepth?: number
+}
+
+export type WavStats = {
+  sampleRateHz: number
+  channels: number
+  bitDepth: number
+  peak: number
+  rms: number
+  peakDb: number
+  rmsDb: number
 }
 
 export const mobileSensorsEmitter = MobileSensors
@@ -107,6 +144,71 @@ export async function startMicrophone(sampleRateHz: number = 16000) {
 export async function stopMicrophone() {
   if (!MobileSensors?.stopMicrophone) return
   await MobileSensors.stopMicrophone()
+}
+
+export async function getRecordingsDirectory(): Promise<string> {
+  if (!MobileSensors?.getRecordingsDirectory) throw new Error('E_MODULE_UNAVAILABLE')
+  return MobileSensors.getRecordingsDirectory()
+}
+
+export async function startAudioRecording(options?: { sampleRateHz?: number }): Promise<StartAudioRecordingResult> {
+  if (!MobileSensors?.startAudioRecording) throw new Error('E_MODULE_UNAVAILABLE')
+  return MobileSensors.startAudioRecording(options ?? {})
+}
+
+export async function stopAudioRecording(): Promise<StopAudioRecordingResult> {
+  if (!MobileSensors?.stopAudioRecording) throw new Error('E_MODULE_UNAVAILABLE')
+  return MobileSensors.stopAudioRecording()
+}
+
+export async function deleteRecording(filePath: string): Promise<void> {
+  if (!MobileSensors?.deleteRecording) throw new Error('E_MODULE_UNAVAILABLE')
+  await MobileSensors.deleteRecording(filePath)
+}
+
+export async function deleteAllRecordings(): Promise<void> {
+  if (!MobileSensors?.deleteAllRecordings) return
+  await MobileSensors.deleteAllRecordings()
+}
+
+export async function getWavWaveform(filePath: string, bars: number): Promise<number[]> {
+  if (!MobileSensors?.getWavWaveform) throw new Error('E_MODULE_UNAVAILABLE')
+  return MobileSensors.getWavWaveform(filePath, bars)
+}
+
+export async function getWavStats(filePath: string): Promise<WavStats> {
+  if (!MobileSensors?.getWavStats) throw new Error('E_MODULE_UNAVAILABLE')
+  return MobileSensors.getWavStats(filePath)
+}
+
+export async function startAudioPlayback(filePath: string): Promise<{ durationMs: number }> {
+  if (!MobileSensors?.startAudioPlayback) throw new Error('E_MODULE_UNAVAILABLE')
+  return MobileSensors.startAudioPlayback(filePath)
+}
+
+export async function pauseAudioPlayback(): Promise<void> {
+  if (!MobileSensors?.pauseAudioPlayback) return
+  await MobileSensors.pauseAudioPlayback()
+}
+
+export async function resumeAudioPlayback(): Promise<void> {
+  if (!MobileSensors?.resumeAudioPlayback) return
+  await MobileSensors.resumeAudioPlayback()
+}
+
+export async function stopAudioPlayback(): Promise<void> {
+  if (!MobileSensors?.stopAudioPlayback) return
+  await MobileSensors.stopAudioPlayback()
+}
+
+export async function seekAudioPlayback(positionMs: number): Promise<void> {
+  if (!MobileSensors?.seekAudioPlayback) return
+  await MobileSensors.seekAudioPlayback(positionMs)
+}
+
+export async function setAudioPlaybackVolume(volume01: number): Promise<void> {
+  if (!MobileSensors?.setAudioPlaybackVolume) return
+  await MobileSensors.setAudioPlaybackVolume(volume01)
 }
 
 export async function startLocationUpdates(minTimeMs: number, minDistanceM: number) {
